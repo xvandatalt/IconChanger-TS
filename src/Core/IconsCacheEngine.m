@@ -154,10 +154,14 @@ typedef struct {
     self.indexLoadAttempted = YES;
     BOOL found = [self discoverIconsCacheDirectory];
     if (!found) {
-        // Right after TrollStore "Rebuild Icon Cache", store.index may not exist yet until an icon is rendered.
-        [[AppLogger shared] log:@"[CACHE] Warming IconServices cache after rebuild..."];
+        // After TrollStore "Rebuild Icon Cache", iconservicesagent can still hold an unlinked fd to the deleted store.index.
+        // Restarting iconservicesagent (without respringing SpringBoard) forces it to create a fresh store.index on disk.
+        [[AppLogger shared] log:@"[CACHE] store.index missing on disk; restarting iconservicesagent & warming cache..."];
+        NSString *out = nil;
+        spawnRootHelper(@[@"restart-iconservices"], &out);
+        usleep(350000);
         [self digestUUIDForBundleIdentifier:@"com.apple.mobilesafari" ensureCached:YES];
-        usleep(300000);
+        usleep(400000);
         [self discoverIconsCacheDirectory];
     }
 
