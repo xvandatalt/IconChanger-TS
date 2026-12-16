@@ -180,6 +180,8 @@ int runRootHelper(int argc, char *argv[]) {
         if (strcmp(cmd, "discover-cache") == 0) {
             return runDiscoverCache();
         } else if (strcmp(cmd, "restart-iconservices") == 0) {
+            killProcessByName("lsd", SIGKILL);
+            killProcessByName("iconservicesd", SIGKILL);
             killProcessByName("iconservicesagent", SIGKILL);
             killProcessByName("com.apple.iconservices", SIGKILL);
             return 0;

@@ -13,7 +13,11 @@ static NSString * const kDefaultIconsCacheDir = @"/private/var/containers/Shared
 @optional
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
 - (void)prepareImagesForImageDescriptors:(NSArray *)descriptors;
+- (id<IconServicesIconSPI>)imageForDescriptor:(id)descriptor;
+- (id<IconServicesIconSPI>)imageForImageDescriptor:(id)descriptor;
 - (CGImageRef)CGImageForImageDescriptor:(id)descriptor;
+- (NSUUID *)uuid;
+- (NSUUID *)UUID;
 - (NSUUID *)digest;
 - (NSUUID *)_digest;
 - (id<IconServicesIconSPI>)_identity;
@@ -321,17 +325,79 @@ typedef struct {
     }
 }
 
+- (NSArray<IconsCacheEntry *> *)directImageUUIDEntriesForBundleIdentifier:(NSString *)bundleID {
+    @synchronized (self) {
+        [self ensureIconServicesLoaded];
+        Class ISIconClass = NSClassFromString(@"ISIcon");
+        Class ISDescClass = NSClassFromString(@"ISImageDescriptor");
+        if (!ISIconClass || !ISDescClass) return @[];
+
+        id<IconServicesIconSPI> icon = [(id<IconServicesIconSPI>)[ISIconClass alloc] initWithBundleIdentifier:bundleID];
+        if (!icon) return @[];
+
+        NSArray<NSString *> *descNames = @[
+            @"com.apple.IconServices.ImageDescriptor.HomeScreen",
+            @"com.apple.IconServices.ImageDescriptor.Spotlight",
+            @"com.apple.IconServices.ImageDescriptor.TableUIName",
+            @"com.apple.IconServices.ImageDescriptor.Notification"
+        ];
+        NSMutableArray *descs = [NSMutableArray array];
+        for (NSString *dn in descNames) {
+            if ([ISDescClass respondsToSelector:@selector(imageDescriptorNamed:)]) {
+                id d = [(Class<IconServicesIconSPI>)ISDescClass imageDescriptorNamed:dn];
+                if (d) [descs addObject:d];
+            }
+        }
+        if (descs.count > 0 && [icon respondsToSelector:@selector(prepareImagesForImageDescriptors:)]) {
+            [icon prepareImagesForImageDescriptors:descs];
+        }
+
+        NSMutableArray<IconsCacheEntry *> *found = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (id d in descs) {
+            id<IconServicesIconSPI> img = nil;
+            if ([icon respondsToSelector:@selector(imageForDescriptor:)]) {
+                img = [icon imageForDescriptor:d];
+            } else if ([icon respondsToSelector:@selector(imageForImageDescriptor:)]) {
+                img = [icon imageForImageDescriptor:d];
+            }
+            if (!img) continue;
+            NSUUID *u = nil;
+            if ([img respondsToSelector:@selector(uuid)]) u = [img uuid];
+            else if ([img respondsToSelector:@selector(UUID)]) u = [img UUID];
+            if (![u isKindOfClass:[NSUUID class]]) continue;
+            NSString *uStr = [u UUIDString];
+            if ([seen containsObject:uStr]) continue;
+            [seen addObject:uStr];
+
+            IconsCacheEntry *entry = [[IconsCacheEntry alloc] init];
+            entry.dataUUID = uStr;
+            entry.filePath = [self.activeIconsCacheDir stringByAppendingPathComponent:[uStr stringByAppendingString:@".isdata"]];
+            entry.widthPt = 60.0;
+            entry.heightPt = 60.0;
+            entry.scale = 3;
+            [found addObject:entry];
+        }
+        return found;
+    }
+}
+
 - (NSArray<IconsCacheEntry *> *)entriesForBundleIdentifier:(NSString *)bundleID {
     if (!self.indexLoadAttempted) {
         [self reloadStoreIndex];
     }
-    if (self.indexMap.count == 0) return @[];
-    NSUUID *digest = [self digestUUIDForBundleIdentifier:bundleID ensureCached:NO];
-    if (!digest) return @[];
-    uuid_t u;
-    [digest getUUIDBytes:u];
-    NSData *key = [NSData dataWithBytes:u length:16];
-    return self.indexMap[key] ?: @[];
+    if (self.indexMap.count > 0) {
+        NSUUID *digest = [self digestUUIDForBundleIdentifier:bundleID ensureCached:NO];
+        if (digest) {
+            uuid_t u;
+            [digest getUUIDBytes:u];
+            NSData *key = [NSData dataWithBytes:u length:16];
+            NSArray<IconsCacheEntry *> *arr = self.indexMap[key];
+            if (arr.count > 0) return arr;
+        }
+    }
+    // Fallback: query ISImage.uuid directly via IconServices XPC (works even if store.index is missing on disk)
+    return [self directImageUUIDEntriesForBundleIdentifier:bundleID];
 }
 
 - (nullable UIImage *)decodeIsDataBytes:(NSData *)data isMasked:(BOOL * _Nullable)isMaskedOut {
