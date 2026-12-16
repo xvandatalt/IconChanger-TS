@@ -6,17 +6,20 @@
 #import <dlfcn.h>
 #import <objc/message.h>
 
-static NSString * const kIconsCacheDir = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
+static NSString * const kDefaultIconsCacheDir = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
 
 // Declare private IconServices selectors via protocol so ARC handles init/ownership cleanly without colliding with CoreImage's digest
 @protocol IconServicesIconSPI <NSObject>
 @optional
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
 - (void)prepareImagesForImageDescriptors:(NSArray *)descriptors;
+- (CGImageRef)CGImageForImageDescriptor:(id)descriptor;
 - (NSUUID *)digest;
 - (NSUUID *)_digest;
 - (id<IconServicesIconSPI>)_identity;
 + (id)imageDescriptorNamed:(NSString *)name;
++ (id)sharedInstance;
+- (NSURL *)cacheURL;
 @end
 
 #pragma pack(push, 1)
@@ -39,10 +42,12 @@ typedef struct {
 @end
 
 @interface IconsCacheEngine ()
+@property (nonatomic, copy) NSString *activeIconsCacheDir;
 @property (nonatomic, strong) NSDictionary<NSData *, NSArray<IconsCacheEntry *> *> *indexMap;
 @property (nonatomic, strong) NSCache<NSString *, UIImage *> *previewCache;
 @property (nonatomic, strong) NSCache<NSString *, NSUUID *> *digestCache;
 @property (nonatomic, assign) BOOL iconServicesLoaded;
+@property (nonatomic, assign) BOOL indexLoadAttempted;
 @end
 
 @implementation IconsCacheEngine
@@ -57,12 +62,13 @@ typedef struct {
 }
 
 + (NSString *)iconsCacheDirectory {
-    return kIconsCacheDir;
+    return [[self shared] activeIconsCacheDir] ?: kDefaultIconsCacheDir;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _activeIconsCacheDir = kDefaultIconsCacheDir;
         _previewCache = [[NSCache alloc] init];
         _previewCache.countLimit = 250;
         _digestCache = [[NSCache alloc] init];
@@ -88,7 +94,7 @@ typedef struct {
     return dir;
 }
 
-- (nullable NSData *)readCacheFileAtPath:(NSString *)cachePath {
+- (nullable NSData *)readCacheFileAtPath:(NSString *)cachePath logError:(BOOL)logError {
     NSData *direct = [NSData dataWithContentsOfFile:cachePath];
     if (direct && direct.length > 0) return direct;
 
@@ -96,17 +102,69 @@ typedef struct {
                         [NSString stringWithFormat:@"r_%@.bin", [[NSUUID UUID] UUIDString]]];
     NSString *out = nil;
     int rc = spawnRootHelper(@[@"copy-out", cachePath, tmpDst], &out);
-    if (rc != 0) return nil;
+    if (rc != 0) {
+        if (logError) {
+            [[AppLogger shared] log:@"[ERR] copy-out failed (rc=%d) for %@: %@",
+             rc, cachePath, [out stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]]];
+        }
+        return nil;
+    }
     NSData *data = [NSData dataWithContentsOfFile:tmpDst];
     [[NSFileManager defaultManager] removeItemAtPath:tmpDst error:nil];
     return data;
 }
 
+- (nullable NSData *)readCacheFileAtPath:(NSString *)cachePath {
+    return [self readCacheFileAtPath:cachePath logError:NO];
+}
+
+- (BOOL)discoverIconsCacheDirectory {
+    // 1. Ask IconServices' own ISIconCacheClient for the live cacheURL
+    [self ensureIconServicesLoaded];
+    Class clientClass = NSClassFromString(@"ISIconCacheClient");
+    if (clientClass && [clientClass respondsToSelector:@selector(sharedInstance)]) {
+        id<IconServicesIconSPI> client = [(Class<IconServicesIconSPI>)clientClass sharedInstance];
+        if (client && [client respondsToSelector:@selector(cacheURL)]) {
+            NSURL *url = [client cacheURL];
+            if ([url isKindOfClass:[NSURL class]] && url.path.length > 0) {
+                self.activeIconsCacheDir = url.path;
+                [[AppLogger shared] log:@"[CACHE] ISIconCacheClient cacheURL = %@", url.path];
+            }
+        }
+    }
+
+    // 2. Ask RootHelper to verify/discover the actual store.index directory on disk
+    NSString *out = nil;
+    int rc = spawnRootHelper(@[@"discover-cache"], &out);
+    NSString *trimmed = [out stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (rc == 0 && [trimmed hasPrefix:@"CACHE_DIR:"]) {
+        NSString *found = [trimmed substringFromIndex:10];
+        if (found.length > 0) {
+            self.activeIconsCacheDir = found;
+            [[AppLogger shared] log:@"[CACHE] Discovered active cache dir: %@", found];
+            return YES;
+        }
+    }
+
+    [[AppLogger shared] log:@"[WARN] discover-cache rc=%d: %@", rc, trimmed];
+    return NO;
+}
+
 - (BOOL)reloadStoreIndex {
-    NSString *indexPath = [kIconsCacheDir stringByAppendingPathComponent:@"store.index"];
-    NSData *idxData = [self readCacheFileAtPath:indexPath];
+    self.indexLoadAttempted = YES;
+    BOOL found = [self discoverIconsCacheDirectory];
+    if (!found) {
+        // Right after TrollStore "Rebuild Icon Cache", store.index may not exist yet until an icon is rendered.
+        [[AppLogger shared] log:@"[CACHE] Warming IconServices cache after rebuild..."];
+        [self digestUUIDForBundleIdentifier:@"com.apple.mobilesafari" ensureCached:YES];
+        usleep(300000);
+        [self discoverIconsCacheDirectory];
+    }
+
+    NSString *indexPath = [self.activeIconsCacheDir stringByAppendingPathComponent:@"store.index"];
+    NSData *idxData = [self readCacheFileAtPath:indexPath logError:YES];
     if (!idxData || idxData.length < 32) {
-        [[AppLogger shared] log:@"[ERR] Failed to read store.index"];
+        [[AppLogger shared] log:@"[ERR] Failed to read store.index at %@", indexPath];
         return NO;
     }
 
@@ -165,7 +223,7 @@ typedef struct {
 
         IconsCacheEntry *entry = [[IconsCacheEntry alloc] init];
         entry.dataUUID = uuidStr;
-        entry.filePath = [kIconsCacheDir stringByAppendingPathComponent:[uuidStr stringByAppendingString:@".isdata"]];
+        entry.filePath = [self.activeIconsCacheDir stringByAppendingPathComponent:[uuidStr stringByAppendingString:@".isdata"]];
         entry.widthPt = w;
         entry.heightPt = h;
         entry.scale = scale;
@@ -228,6 +286,10 @@ typedef struct {
                 if (desc && [icon respondsToSelector:@selector(prepareImagesForImageDescriptors:)]) {
                     [icon prepareImagesForImageDescriptors:@[desc]];
                 }
+                if (desc && [icon respondsToSelector:@selector(CGImageForImageDescriptor:)]) {
+                    CGImageRef cg = [icon CGImageForImageDescriptor:desc];
+                    (void)cg;
+                }
             }
         }
 
@@ -256,9 +318,10 @@ typedef struct {
 }
 
 - (NSArray<IconsCacheEntry *> *)entriesForBundleIdentifier:(NSString *)bundleID {
-    if (self.indexMap.count == 0) {
+    if (!self.indexLoadAttempted) {
         [self reloadStoreIndex];
     }
+    if (self.indexMap.count == 0) return @[];
     NSUUID *digest = [self digestUUIDForBundleIdentifier:bundleID ensureCached:NO];
     if (!digest) return @[];
     uuid_t u;
@@ -387,6 +450,25 @@ typedef struct {
     NSUInteger total = bundleIDs.count;
     NSUInteger idx = 0;
 
+    // Pre-warm any apps not yet present in store.index in one pass, then reload store.index once
+    NSMutableArray<NSString *> *missingApps = [NSMutableArray array];
+    for (NSString *bundleID in bundleIDs) {
+        if ([excluded containsObject:bundleID]) continue;
+        if ([self entriesForBundleIdentifier:bundleID].count == 0) {
+            [missingApps addObject:bundleID];
+        }
+    }
+    if (missingApps.count > 0) {
+        if (progress) {
+            progress(0, total, [NSString stringWithFormat:@"Warming cache for %lu app(s)...", (unsigned long)missingApps.count]);
+        }
+        for (NSString *bid in missingApps) {
+            [self digestUUIDForBundleIdentifier:bid ensureCached:YES];
+        }
+        usleep(300000);
+        [self reloadStoreIndex];
+    }
+
     for (NSString *bundleID in bundleIDs) {
         idx++;
         if ([excluded containsObject:bundleID]) {
@@ -412,12 +494,6 @@ typedef struct {
         }
 
         NSArray<IconsCacheEntry *> *entries = [self entriesForBundleIdentifier:bundleID];
-        if (entries.count == 0) {
-            // Try warming IconServices cache once for this app and re-checking
-            [self digestUUIDForBundleIdentifier:bundleID ensureCached:YES];
-            [self reloadStoreIndex];
-            entries = [self entriesForBundleIdentifier:bundleID];
-        }
         if (entries.count == 0) {
             result.appsSkipped++;
             continue;
@@ -488,7 +564,7 @@ typedef struct {
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *manifest = [NSMutableArray array];
     for (NSString *fn in files) {
         NSString *src = [backupDir stringByAppendingPathComponent:fn];
-        NSString *dst = [kIconsCacheDir stringByAppendingPathComponent:fn];
+        NSString *dst = [self.activeIconsCacheDir stringByAppendingPathComponent:fn];
         if ([[NSFileManager defaultManager] fileExistsAtPath:src]) {
             [manifest addObject:@{ @"src": src, @"dst": dst }];
         }
@@ -512,11 +588,12 @@ typedef struct {
     NSArray<NSString *> *files = [[BackupManager shared] allBackedUpFilenames];
     if (files.count == 0) return 0;
 
+    [self discoverIconsCacheDirectory];
     NSString *backupDir = [[BackupManager shared] originalBackupDirectory];
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *manifest = [NSMutableArray array];
     for (NSString *fn in files) {
         NSString *src = [backupDir stringByAppendingPathComponent:fn];
-        NSString *dst = [kIconsCacheDir stringByAppendingPathComponent:fn];
+        NSString *dst = [self.activeIconsCacheDir stringByAppendingPathComponent:fn];
         [manifest addObject:@{ @"src": src, @"dst": dst }];
     }
 

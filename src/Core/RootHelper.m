@@ -126,14 +126,60 @@ static int killProcessByName(const char *targetName, int sig) {
     return killed;
 }
 
+static int runDiscoverCache(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *defaultDir = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
+    NSString *defaultIdx = [defaultDir stringByAppendingPathComponent:@"store.index"];
+    if ([fm fileExistsAtPath:defaultIdx]) {
+        printf("CACHE_DIR:%s\n", defaultDir.UTF8String);
+        return 0;
+    }
+
+    // Scan /private/var/containers/Shared/SystemGroup/*/Library/Caches/com.apple.IconsCache
+    NSString *sgRoot = @"/private/var/containers/Shared/SystemGroup";
+    NSArray<NSString *> *groups = [fm contentsOfDirectoryAtPath:sgRoot error:nil];
+    NSString *bestDir = nil;
+    NSDate *bestDate = nil;
+    for (NSString *g in groups) {
+        NSString *cand = [[sgRoot stringByAppendingPathComponent:g] stringByAppendingPathComponent:@"Library/Caches/com.apple.IconsCache"];
+        NSString *idx = [cand stringByAppendingPathComponent:@"store.index"];
+        if ([fm fileExistsAtPath:idx]) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:idx error:nil];
+            NSDate *mod = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+            if (!bestDate || [mod compare:bestDate] == NSOrderedDescending) {
+                bestDate = mod;
+                bestDir = cand;
+            }
+        }
+    }
+    if (bestDir) {
+        printf("CACHE_DIR:%s\n", bestDir.UTF8String);
+        return 0;
+    }
+
+    // Diagnostic info when store.index is missing everywhere
+    BOOL isDir = NO;
+    BOOL dirExists = [fm fileExistsAtPath:defaultDir isDirectory:&isDir];
+    fprintf(stderr, "NOT_FOUND defaultDirExists=%d isDir=%d groups=%lu\n",
+            dirExists, isDir, (unsigned long)groups.count);
+    if (dirExists && isDir) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:defaultDir error:nil];
+        fprintf(stderr, "defaultDir items (%lu): %s\n", (unsigned long)items.count,
+                [[items subarrayWithRange:NSMakeRange(0, MIN(10, items.count))] componentsJoinedByString:@", "].UTF8String);
+    }
+    return 30;
+}
+
 int runRootHelper(int argc, char *argv[]) {
     @autoreleasepool {
         if (argc < 3) {
-            fprintf(stderr, "Usage: --root-helper <whoami|copy-out|write-in|batch-write|respring> [args...]\n");
+            fprintf(stderr, "Usage: --root-helper <whoami|discover-cache|copy-out|write-in|batch-write|respring> [args...]\n");
             return 10;
         }
         const char *cmd = argv[2];
-        if (strcmp(cmd, "copy-out") == 0 && argc >= 5) {
+        if (strcmp(cmd, "discover-cache") == 0) {
+            return runDiscoverCache();
+        } else if (strcmp(cmd, "copy-out") == 0 && argc >= 5) {
             return copyFileRaw(argv[3], argv[4], NO);
         } else if (strcmp(cmd, "write-in") == 0 && argc >= 5) {
             return copyFileRaw(argv[3], argv[4], YES);
