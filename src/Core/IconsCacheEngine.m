@@ -8,6 +8,16 @@
 
 static NSString * const kIconsCacheDir = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
 
+// Declare private IconServices selectors so ARC handles init/ownership semantics properly
+@interface NSObject (IconServicesSPI)
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
+- (void)prepareImagesForImageDescriptors:(NSArray *)descriptors;
+- (NSUUID *)digest;
+- (NSUUID *)_digest;
+- (id)_identity;
++ (id)imageDescriptorNamed:(NSString *)name;
+@end
+
 #pragma pack(push, 1)
 typedef struct {
     uint32_t version;
@@ -191,65 +201,57 @@ typedef struct {
         if (cached) return cached;
     }
 
-    [self ensureIconServicesLoaded];
-    Class ISIconClass = NSClassFromString(@"ISIcon");
-    Class ISBundleIconClass = NSClassFromString(@"ISBundleIcon");
-    SEL initSel = NSSelectorFromString(@"initWithBundleIdentifier:");
-
-    id icon = nil;
-    if (ISIconClass) {
-        id placeholder = [ISIconClass alloc];
-        if ([placeholder respondsToSelector:initSel]) {
-            icon = ((id (*)(id, SEL, id))objc_msgSend)(placeholder, initSel, bundleID);
+    @synchronized (self) {
+        if (!ensureCached) {
+            NSUUID *cached = [self.digestCache objectForKey:bundleID];
+            if (cached) return cached;
         }
-    }
-    if (!icon && ISBundleIconClass) {
-        id placeholder = [ISBundleIconClass alloc];
-        if ([placeholder respondsToSelector:initSel]) {
-            icon = ((id (*)(id, SEL, id))objc_msgSend)(placeholder, initSel, bundleID);
-        }
-    }
-    if (!icon) return nil;
 
-    if (ensureCached) {
-        Class ISImageDescriptorClass = NSClassFromString(@"ISImageDescriptor");
-        if (ISImageDescriptorClass) {
-            SEL homeDescSel = NSSelectorFromString(@"imageDescriptorNamed:");
-            if ([ISImageDescriptorClass respondsToSelector:homeDescSel]) {
-                id desc = ((id (*)(id, SEL, id))objc_msgSend)(ISImageDescriptorClass, homeDescSel, @"com.apple.IconServices.ImageDescriptor.HomeScreen");
-                SEL prepSel = NSSelectorFromString(@"prepareImagesForImageDescriptors:");
-                if (desc && [icon respondsToSelector:prepSel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(icon, prepSel, @[desc]);
+        [self ensureIconServicesLoaded];
+        Class ISIconClass = NSClassFromString(@"ISIcon");
+        Class ISBundleIconClass = NSClassFromString(@"ISBundleIcon");
+
+        id icon = nil;
+        if (ISIconClass) {
+            icon = [[ISIconClass alloc] initWithBundleIdentifier:bundleID];
+        }
+        if (!icon && ISBundleIconClass) {
+            icon = [[ISBundleIconClass alloc] initWithBundleIdentifier:bundleID];
+        }
+        if (!icon) return nil;
+
+        if (ensureCached) {
+            Class ISImageDescriptorClass = NSClassFromString(@"ISImageDescriptor");
+            if (ISImageDescriptorClass && [ISImageDescriptorClass respondsToSelector:@selector(imageDescriptorNamed:)]) {
+                id desc = [ISImageDescriptorClass imageDescriptorNamed:@"com.apple.IconServices.ImageDescriptor.HomeScreen"];
+                if (desc && [icon respondsToSelector:@selector(prepareImagesForImageDescriptors:)]) {
+                    [icon prepareImagesForImageDescriptors:@[desc]];
                 }
             }
         }
-    }
 
-    NSUUID *digest = nil;
-    NSArray<NSString *> *sels = @[@"digest", @"_digest", @"UUID", @"_UUID"];
-    for (NSString *sn in sels) {
-        SEL s = NSSelectorFromString(sn);
-        if ([icon respondsToSelector:s]) {
-            id v = ((id (*)(id, SEL))objc_msgSend)(icon, s);
-            if ([v isKindOfClass:[NSUUID class]]) { digest = v; break; }
+        NSUUID *digest = nil;
+        if ([icon respondsToSelector:@selector(digest)]) {
+            id v = [icon digest];
+            if ([v isKindOfClass:[NSUUID class]]) digest = v;
         }
-    }
-    if (!digest) {
-        SEL idSel = NSSelectorFromString(@"_identity");
-        if ([icon respondsToSelector:idSel]) {
-            id ident = ((id (*)(id, SEL))objc_msgSend)(icon, idSel);
-            SEL dSel = NSSelectorFromString(@"digest");
-            if (ident && [ident respondsToSelector:dSel]) {
-                id v = ((id (*)(id, SEL))objc_msgSend)(ident, dSel);
+        if (!digest && [icon respondsToSelector:@selector(_digest)]) {
+            id v = [icon _digest];
+            if ([v isKindOfClass:[NSUUID class]]) digest = v;
+        }
+        if (!digest && [icon respondsToSelector:@selector(_identity)]) {
+            id ident = [icon _identity];
+            if (ident && [ident respondsToSelector:@selector(digest)]) {
+                id v = [ident digest];
                 if ([v isKindOfClass:[NSUUID class]]) digest = v;
             }
         }
-    }
 
-    if (digest) {
-        [self.digestCache setObject:digest forKey:bundleID];
+        if (digest) {
+            [self.digestCache setObject:digest forKey:bundleID];
+        }
+        return digest;
     }
-    return digest;
 }
 
 - (NSArray<IconsCacheEntry *> *)entriesForBundleIdentifier:(NSString *)bundleID {

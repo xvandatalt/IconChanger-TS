@@ -20,7 +20,7 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Apps";
-    self.iconLoadQueue = dispatch_queue_create("com.xvandatalt.iconchanger.iconload", DISPATCH_QUEUE_CONCURRENT);
+    self.iconLoadQueue = dispatch_queue_create("com.xvandatalt.iconchanger.iconload", DISPATCH_QUEUE_SERIAL);
     self.tableView.rowHeight = 64;
 
     self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
