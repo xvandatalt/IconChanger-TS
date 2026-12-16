@@ -41,6 +41,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/third_party/zstd"
           cp /tmp/zstd/build/single_file_libs/zstddeclib.c "$GITHUB_WORKSPACE/third_party/zstd/"
           cp /tmp/zstd/lib/zstd.h "$GITHUB_WORKSPACE/third_party/zstd/"
+          cp /tmp/zstd/lib/zstd_errors.h "$GITHUB_WORKSPACE/third_party/zstd/"
           rm -rf /tmp/zstd
 
       - name: Build & sign TrollStore IPA/TIPA
