@@ -1,0 +1,63 @@
+name: Build IconChanger-TS IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl git perl xz-utils zip unzip libxml2 libtinfo5 python3
+
+      - name: Setup Theos, Linux iOS Toolchain & SDKs
+        run: |
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          git clone --depth=1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/toolchain"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" | tar -xJf - -C "$HOME/theos/toolchain/"
+          curl -fsSL "https://github.com/theos/sdks/archive/refs/heads/master.zip" -o /tmp/sdks.zip
+          unzip -q /tmp/sdks.zip -d /tmp/sdks_extract
+          cp -R /tmp/sdks_extract/sdks-master/*.sdk "$HOME/theos/sdks/"
+          rm -rf /tmp/sdks.zip /tmp/sdks_extract
+
+      - name: Generate single-file zstd decoder (for .deb data.tar.zst)
+        run: |
+          git clone --depth=1 https://github.com/facebook/zstd.git /tmp/zstd
+          cd /tmp/zstd/build/single_file_libs
+          chmod +x create_single_file_decoder.sh
+          ./create_single_file_decoder.sh
+          mkdir -p "$GITHUB_WORKSPACE/third_party/zstd"
+          cp /tmp/zstd/build/single_file_libs/zstddeclib.c "$GITHUB_WORKSPACE/third_party/zstd/"
+          cp /tmp/zstd/lib/zstd.h "$GITHUB_WORKSPACE/third_party/zstd/"
+          rm -rf /tmp/zstd
+
+      - name: Build & sign TrollStore IPA/TIPA
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          make tipa
+
+      - name: Verify embedded entitlements
+        run: |
+          export PATH="$HOME/theos/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          ldid -e build/Payload/IconChangerTS.app/IconChangerTS
+
+      - name: Upload IPA & TIPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: IconChanger-TS
+          path: |
+            build/IconChanger-TS.ipa
+            build/IconChanger-TS.tipa

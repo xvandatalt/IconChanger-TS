@@ -1,0 +1,542 @@
+#import "IconsCacheEngine.h"
+#import "AppEnumerator.h"
+#import "BackupManager.h"
+#import "RootHelper.h"
+#import "AppLogger.h"
+#import <dlfcn.h>
+#import <objc/message.h>
+
+static NSString * const kIconsCacheDir = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t version;
+    float    widthPt;
+    float    heightPt;
+    uint32_t scale;
+    uint32_t payloadSize;
+    float    minWidthPt;
+    float    minHeightPt;
+    uint32_t flags;
+} ISDataHeader;
+#pragma pack(pop)
+
+@implementation IconsCacheEntry
+@end
+
+@implementation IconsCacheApplyResult
+@end
+
+@interface IconsCacheEngine ()
+@property (nonatomic, strong) NSDictionary<NSData *, NSArray<IconsCacheEntry *> *> *indexMap;
+@property (nonatomic, strong) NSCache<NSString *, UIImage *> *previewCache;
+@property (nonatomic, strong) NSCache<NSString *, NSUUID *> *digestCache;
+@property (nonatomic, assign) BOOL iconServicesLoaded;
+@end
+
+@implementation IconsCacheEngine
+
++ (instancetype)shared {
+    static IconsCacheEngine *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[IconsCacheEngine alloc] init];
+    });
+    return inst;
+}
+
++ (NSString *)iconsCacheDirectory {
+    return kIconsCacheDir;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _previewCache = [[NSCache alloc] init];
+        _previewCache.countLimit = 250;
+        _digestCache = [[NSCache alloc] init];
+        _digestCache.countLimit = 500;
+        _indexMap = @{};
+    }
+    return self;
+}
+
+- (void)ensureIconServicesLoaded {
+    if (self.iconServicesLoaded) return;
+    void *h = dlopen("/System/Library/PrivateFrameworks/IconServices.framework/IconServices", RTLD_NOW);
+    if (h) {
+        self.iconServicesLoaded = YES;
+    } else {
+        [[AppLogger shared] log:@"[ERR] dlopen IconServices failed: %s", dlerror()];
+    }
+}
+
+- (NSString *)workTempDirectory {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"IconsCacheTSWork"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+- (nullable NSData *)readCacheFileAtPath:(NSString *)cachePath {
+    NSData *direct = [NSData dataWithContentsOfFile:cachePath];
+    if (direct && direct.length > 0) return direct;
+
+    NSString *tmpDst = [[self workTempDirectory] stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"r_%@.bin", [[NSUUID UUID] UUIDString]]];
+    NSString *out = nil;
+    int rc = spawnRootHelper(@[@"copy-out", cachePath, tmpDst], &out);
+    if (rc != 0) return nil;
+    NSData *data = [NSData dataWithContentsOfFile:tmpDst];
+    [[NSFileManager defaultManager] removeItemAtPath:tmpDst error:nil];
+    return data;
+}
+
+- (BOOL)reloadStoreIndex {
+    NSString *indexPath = [kIconsCacheDir stringByAppendingPathComponent:@"store.index"];
+    NSData *idxData = [self readCacheFileAtPath:indexPath];
+    if (!idxData || idxData.length < 32) {
+        [[AppLogger shared] log:@"[ERR] Failed to read store.index"];
+        return NO;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)idxData.bytes;
+    uint32_t version = 0, valid = 0, entryCount = 0;
+    memcpy(&version, bytes + 0, 4);
+    memcpy(&valid, bytes + 4, 4);
+    memcpy(&entryCount, bytes + 8, 4);
+
+    // Build key_uuid (16-byte NSData) -> list of unique IconsCacheEntry
+    NSMutableDictionary<NSData *, NSMutableArray<IconsCacheEntry *> *> *map = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSData *, NSMutableSet<NSString *> *> *seenPerKey = [NSMutableDictionary dictionary];
+
+    // Scan 4-byte aligned offsets for active 152-byte nodes (flags == 1, valid dimensions, UUIDv3 key)
+    NSUInteger limit = (idxData.length > 120) ? (idxData.length - 120) : 0;
+    for (NSUInteger e = 32; e < limit; e += 4) {
+        uint32_t flags = 0;
+        memcpy(&flags, bytes + e, 4);
+        if (flags != 1) continue;
+
+        uint32_t scale = 0;
+        memcpy(&scale, bytes + e + 44, 4);
+        if (scale < 1 || scale > 4) continue;
+
+        double minSz = 0, w = 0, h = 0;
+        memcpy(&minSz, bytes + e + 20, 8);
+        memcpy(&w,     bytes + e + 28, 8);
+        memcpy(&h,     bytes + e + 36, 8);
+
+        if (!(w >= 8.0 && w <= 1024.0 && h >= 8.0 && h <= 1024.0 && minSz >= 0.0 && minSz <= 1024.0)) {
+            continue;
+        }
+        // Check that w and h are finite integer-ish point sizes
+        if (w != floor(w) || h != floor(h)) continue;
+
+        // Verify data_uuid is non-zero
+        const uint8_t *dataPtr = bytes + e + 64;
+        BOOL allZero = YES;
+        for (int k = 0; k < 16; k++) {
+            if (dataPtr[k] != 0) { allZero = NO; break; }
+        }
+        if (allZero) continue;
+
+        NSData *keyData = [NSData dataWithBytes:(bytes + e + 4) length:16];
+        uuid_t du;
+        memcpy(du, dataPtr, 16);
+        NSString *uuidStr = [[[NSUUID alloc] initWithUUIDBytes:du] UUIDString];
+
+        NSMutableSet<NSString *> *seen = seenPerKey[keyData];
+        if (!seen) {
+            seen = [NSMutableSet set];
+            seenPerKey[keyData] = seen;
+        }
+        if ([seen containsObject:uuidStr]) continue;
+        [seen addObject:uuidStr];
+
+        IconsCacheEntry *entry = [[IconsCacheEntry alloc] init];
+        entry.dataUUID = uuidStr;
+        entry.filePath = [kIconsCacheDir stringByAppendingPathComponent:[uuidStr stringByAppendingString:@".isdata"]];
+        entry.widthPt = w;
+        entry.heightPt = h;
+        entry.scale = scale;
+
+        NSMutableArray<IconsCacheEntry *> *arr = map[keyData];
+        if (!arr) {
+            arr = [NSMutableArray array];
+            map[keyData] = arr;
+        }
+        [arr addObject:entry];
+    }
+
+    // Sort each app's entries largest-first
+    for (NSMutableArray<IconsCacheEntry *> *arr in map.allValues) {
+        [arr sortUsingComparator:^NSComparisonResult(IconsCacheEntry *a, IconsCacheEntry *b) {
+            double areaA = a.widthPt * a.heightPt * a.scale;
+            double areaB = b.widthPt * b.heightPt * b.scale;
+            if (areaA > areaB) return NSOrderedAscending;
+            if (areaA < areaB) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    }
+
+    self.indexMap = [map copy];
+    [[AppLogger shared] log:@"[INDEX] Loaded store.index (ver=%u, entries=%u, uniqueKeys=%lu)",
+     version, entryCount, (unsigned long)self.indexMap.count];
+    return YES;
+}
+
+- (nullable NSUUID *)digestUUIDForBundleIdentifier:(NSString *)bundleID ensureCached:(BOOL)ensureCached {
+    if (bundleID.length == 0) return nil;
+    if (!ensureCached) {
+        NSUUID *cached = [self.digestCache objectForKey:bundleID];
+        if (cached) return cached;
+    }
+
+    [self ensureIconServicesLoaded];
+    Class ISIconClass = NSClassFromString(@"ISIcon");
+    Class ISBundleIconClass = NSClassFromString(@"ISBundleIcon");
+    SEL initSel = NSSelectorFromString(@"initWithBundleIdentifier:");
+
+    id icon = nil;
+    if (ISIconClass) {
+        id placeholder = [ISIconClass alloc];
+        if ([placeholder respondsToSelector:initSel]) {
+            icon = ((id (*)(id, SEL, id))objc_msgSend)(placeholder, initSel, bundleID);
+        }
+    }
+    if (!icon && ISBundleIconClass) {
+        id placeholder = [ISBundleIconClass alloc];
+        if ([placeholder respondsToSelector:initSel]) {
+            icon = ((id (*)(id, SEL, id))objc_msgSend)(placeholder, initSel, bundleID);
+        }
+    }
+    if (!icon) return nil;
+
+    if (ensureCached) {
+        Class ISImageDescriptorClass = NSClassFromString(@"ISImageDescriptor");
+        if (ISImageDescriptorClass) {
+            SEL homeDescSel = NSSelectorFromString(@"imageDescriptorNamed:");
+            if ([ISImageDescriptorClass respondsToSelector:homeDescSel]) {
+                id desc = ((id (*)(id, SEL, id))objc_msgSend)(ISImageDescriptorClass, homeDescSel, @"com.apple.IconServices.ImageDescriptor.HomeScreen");
+                SEL prepSel = NSSelectorFromString(@"prepareImagesForImageDescriptors:");
+                if (desc && [icon respondsToSelector:prepSel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(icon, prepSel, @[desc]);
+                }
+            }
+        }
+    }
+
+    NSUUID *digest = nil;
+    NSArray<NSString *> *sels = @[@"digest", @"_digest", @"UUID", @"_UUID"];
+    for (NSString *sn in sels) {
+        SEL s = NSSelectorFromString(sn);
+        if ([icon respondsToSelector:s]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(icon, s);
+            if ([v isKindOfClass:[NSUUID class]]) { digest = v; break; }
+        }
+    }
+    if (!digest) {
+        SEL idSel = NSSelectorFromString(@"_identity");
+        if ([icon respondsToSelector:idSel]) {
+            id ident = ((id (*)(id, SEL))objc_msgSend)(icon, idSel);
+            SEL dSel = NSSelectorFromString(@"digest");
+            if (ident && [ident respondsToSelector:dSel]) {
+                id v = ((id (*)(id, SEL))objc_msgSend)(ident, dSel);
+                if ([v isKindOfClass:[NSUUID class]]) digest = v;
+            }
+        }
+    }
+
+    if (digest) {
+        [self.digestCache setObject:digest forKey:bundleID];
+    }
+    return digest;
+}
+
+- (NSArray<IconsCacheEntry *> *)entriesForBundleIdentifier:(NSString *)bundleID {
+    if (self.indexMap.count == 0) {
+        [self reloadStoreIndex];
+    }
+    NSUUID *digest = [self digestUUIDForBundleIdentifier:bundleID ensureCached:NO];
+    if (!digest) return @[];
+    uuid_t u;
+    [digest getUUIDBytes:u];
+    NSData *key = [NSData dataWithBytes:u length:16];
+    return self.indexMap[key] ?: @[];
+}
+
+- (nullable UIImage *)decodeIsDataBytes:(NSData *)data isMasked:(BOOL * _Nullable)isMaskedOut {
+    if (!data || data.length < sizeof(ISDataHeader)) return nil;
+    ISDataHeader hdr;
+    memcpy(&hdr, data.bytes, sizeof(ISDataHeader));
+    int wPx = (int)llroundf(hdr.widthPt * (float)hdr.scale);
+    int hPx = (int)llroundf(hdr.heightPt * (float)hdr.scale);
+    size_t expected = (size_t)wPx * (size_t)hPx * 4;
+    if (wPx <= 0 || hPx <= 0 || data.length < sizeof(ISDataHeader) + expected) return nil;
+
+    const uint8_t *pixels = (const uint8_t *)data.bytes + sizeof(ISDataHeader);
+    if (isMaskedOut) *isMaskedOut = (pixels[3] == 0);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, wPx, hPx, 8, wPx * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+
+    memcpy(CGBitmapContextGetData(ctx), pixels, expected);
+    CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!cgImg) return nil;
+
+    UIImage *img = [UIImage imageWithCGImage:cgImg scale:(CGFloat)hdr.scale orientation:UIImageOrientationUp];
+    CGImageRelease(cgImg);
+    return img;
+}
+
+- (nullable UIImage *)previewIconForBundleIdentifier:(NSString *)bundleID {
+    UIImage *cached = [self.previewCache objectForKey:bundleID];
+    if (cached) return cached;
+
+    NSArray<IconsCacheEntry *> *entries = [self entriesForBundleIdentifier:bundleID];
+    UIImage *best = nil;
+    for (IconsCacheEntry *e in entries) {
+        NSData *d = [self readCacheFileAtPath:e.filePath];
+        if (!d) continue;
+        BOOL masked = NO;
+        UIImage *img = [self decodeIsDataBytes:d isMasked:&masked];
+        if (img) {
+            best = img;
+            if (masked) break;
+        }
+    }
+    if (best) {
+        [self.previewCache setObject:best forKey:bundleID];
+    }
+    return best;
+}
+
+- (void)invalidatePreviewCacheForBundleID:(nullable NSString *)bundleID {
+    if (bundleID) {
+        [self.previewCache removeObjectForKey:bundleID];
+    } else {
+        [self.previewCache removeAllObjects];
+    }
+}
+
+- (nullable NSData *)buildPatchedIsDataFromOriginal:(NSData *)origData replacementImage:(UIImage *)replacementImage {
+    if (!origData || origData.length < sizeof(ISDataHeader) || !replacementImage) return nil;
+    ISDataHeader hdr;
+    memcpy(&hdr, origData.bytes, sizeof(ISDataHeader));
+    int wPx = (int)llroundf(hdr.widthPt * (float)hdr.scale);
+    int hPx = (int)llroundf(hdr.heightPt * (float)hdr.scale);
+    size_t pixelBytes = (size_t)wPx * (size_t)hPx * 4;
+    if (wPx <= 0 || hPx <= 0 || origData.length < sizeof(ISDataHeader) + pixelBytes) return nil;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, wPx, hPx, 8, wPx * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextTranslateCTM(ctx, 0, hPx);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    UIGraphicsPushContext(ctx);
+    [replacementImage drawInRect:CGRectMake(0, 0, wPx, hPx)];
+    UIGraphicsPopContext();
+
+    uint8_t *newPixels = (uint8_t *)CGBitmapContextGetData(ctx);
+    const uint8_t *origPixels = (const uint8_t *)origData.bytes + sizeof(ISDataHeader);
+
+    if (origPixels[3] == 0) {
+        for (size_t i = 0; i < pixelBytes; i += 4) {
+            uint8_t maskA = origPixels[i + 3];
+            if (maskA == 0) {
+                newPixels[i] = 0; newPixels[i+1] = 0; newPixels[i+2] = 0; newPixels[i+3] = 0;
+            } else if (maskA < 255) {
+                uint32_t m = maskA;
+                newPixels[i]   = (uint8_t)((newPixels[i]   * m + 127) / 255);
+                newPixels[i+1] = (uint8_t)((newPixels[i+1] * m + 127) / 255);
+                newPixels[i+2] = (uint8_t)((newPixels[i+2] * m + 127) / 255);
+                newPixels[i+3] = (uint8_t)((newPixels[i+3] * m + 127) / 255);
+            }
+        }
+    }
+
+    NSMutableData *patched = [NSMutableData dataWithCapacity:sizeof(ISDataHeader) + pixelBytes];
+    [patched appendBytes:&hdr length:sizeof(ISDataHeader)];
+    [patched appendBytes:newPixels length:pixelBytes];
+    CGContextRelease(ctx);
+    return patched;
+}
+
+- (IconsCacheApplyResult *)applyIconMap:(NSDictionary<NSString *, id> *)bundleToImageOrPath
+                               progress:(nullable IconsCacheProgressBlock)progress {
+    IconsCacheApplyResult *result = [[IconsCacheApplyResult alloc] init];
+    NSSet<NSString *> *excluded = [AppEnumerator excludedBundleIDs];
+    [self reloadStoreIndex];
+
+    NSString *batchDir = [[self workTempDirectory] stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@"batch_%@", [[NSUUID UUID] UUIDString]]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:batchDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *writeManifest = [NSMutableArray array];
+    NSArray<NSString *> *bundleIDs = bundleToImageOrPath.allKeys;
+    NSUInteger total = bundleIDs.count;
+    NSUInteger idx = 0;
+
+    for (NSString *bundleID in bundleIDs) {
+        idx++;
+        if ([excluded containsObject:bundleID]) {
+            result.appsSkipped++;
+            continue;
+        }
+
+        if (progress) {
+            progress(idx, total, [NSString stringWithFormat:@"Preparing %@ (%lu/%lu)...",
+                                  bundleID, (unsigned long)idx, (unsigned long)total]);
+        }
+
+        id val = bundleToImageOrPath[bundleID];
+        UIImage *img = nil;
+        if ([val isKindOfClass:[UIImage class]]) {
+            img = (UIImage *)val;
+        } else if ([val isKindOfClass:[NSString class]]) {
+            img = [UIImage imageWithContentsOfFile:(NSString *)val];
+        }
+        if (!img) {
+            result.appsSkipped++;
+            continue;
+        }
+
+        NSArray<IconsCacheEntry *> *entries = [self entriesForBundleIdentifier:bundleID];
+        if (entries.count == 0) {
+            // Try warming IconServices cache once for this app and re-checking
+            [self digestUUIDForBundleIdentifier:bundleID ensureCached:YES];
+            [self reloadStoreIndex];
+            entries = [self entriesForBundleIdentifier:bundleID];
+        }
+        if (entries.count == 0) {
+            result.appsSkipped++;
+            continue;
+        }
+
+        BOOL appHadAnyFile = NO;
+        for (IconsCacheEntry *entry in entries) {
+            NSString *filename = entry.filePath.lastPathComponent;
+            // Always prefer immutable backup as clean source for header + squircle mask
+            NSData *origData = [[BackupManager shared] originalBackupDataForFilename:filename];
+            if (!origData) {
+                origData = [self readCacheFileAtPath:entry.filePath];
+                if (origData) {
+                    [[BackupManager shared] recordOriginalBackupData:origData filename:filename forBundleID:bundleID];
+                }
+            }
+            if (!origData) continue;
+
+            NSData *patched = [self buildPatchedIsDataFromOriginal:origData replacementImage:img];
+            if (!patched) continue;
+
+            NSString *tmpPath = [batchDir stringByAppendingPathComponent:filename];
+            if ([patched writeToFile:tmpPath atomically:YES]) {
+                [writeManifest addObject:@{ @"src": tmpPath, @"dst": entry.filePath }];
+                appHadAnyFile = YES;
+            }
+        }
+
+        if (appHadAnyFile) {
+            result.appsProcessed++;
+            [self invalidatePreviewCacheForBundleID:bundleID];
+        } else {
+            result.appsSkipped++;
+        }
+    }
+
+    if (writeManifest.count > 0) {
+        if (progress) {
+            progress(total, total, [NSString stringWithFormat:@"Writing %lu .isdata files as root...",
+                                    (unsigned long)writeManifest.count]);
+        }
+        NSString *manifestPath = [batchDir stringByAppendingPathComponent:@"manifest.json"];
+        NSData *json = [NSJSONSerialization dataWithJSONObject:writeManifest options:0 error:nil];
+        [json writeToFile:manifestPath atomically:YES];
+
+        NSString *out = nil;
+        int rc = spawnRootHelper(@[@"batch-write", manifestPath], &out);
+        [[AppLogger shared] log:@"[APPLY] batch-write rc=%d files=%lu out=%@",
+         rc, (unsigned long)writeManifest.count, [out stringByTrimmingCharactersInSet:[NSCharacterSet newlineCharacterSet]]];
+        result.success = (rc == 0);
+        result.filesPatched = (rc == 0) ? writeManifest.count : 0;
+    } else {
+        result.success = NO;
+    }
+
+    [[NSFileManager defaultManager] removeItemAtPath:batchDir error:nil];
+    result.summary = [NSString stringWithFormat:@"Applied %lu app(s) (%lu cache files). Skipped %lu.",
+                      (unsigned long)result.appsProcessed, (unsigned long)result.filesPatched, (unsigned long)result.appsSkipped];
+    [[AppLogger shared] log:@"[APPLY] %@", result.summary];
+    return result;
+}
+
+- (BOOL)restoreBundleIdentifier:(NSString *)bundleID {
+    NSArray<NSString *> *files = [[BackupManager shared] backedUpFilenamesForBundleID:bundleID];
+    if (files.count == 0) return NO;
+
+    NSString *backupDir = [[BackupManager shared] originalBackupDirectory];
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *manifest = [NSMutableArray array];
+    for (NSString *fn in files) {
+        NSString *src = [backupDir stringByAppendingPathComponent:fn];
+        NSString *dst = [kIconsCacheDir stringByAppendingPathComponent:fn];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:src]) {
+            [manifest addObject:@{ @"src": src, @"dst": dst }];
+        }
+    }
+    if (manifest.count == 0) return NO;
+
+    NSString *mPath = [[self workTempDirectory] stringByAppendingPathComponent:@"restore_one.json"];
+    [[NSJSONSerialization dataWithJSONObject:manifest options:0 error:nil] writeToFile:mPath atomically:YES];
+    NSString *out = nil;
+    int rc = spawnRootHelper(@[@"batch-write", mPath], &out);
+    [[NSFileManager defaultManager] removeItemAtPath:mPath error:nil];
+    if (rc == 0) {
+        [[BackupManager shared] removeCustomIconForBundleID:bundleID];
+        [self invalidatePreviewCacheForBundleID:bundleID];
+        [[AppLogger shared] log:@"[RESTORE] Restored %@ (%lu files)", bundleID, (unsigned long)manifest.count];
+    }
+    return (rc == 0);
+}
+
+- (NSUInteger)restoreAllBackups {
+    NSArray<NSString *> *files = [[BackupManager shared] allBackedUpFilenames];
+    if (files.count == 0) return 0;
+
+    NSString *backupDir = [[BackupManager shared] originalBackupDirectory];
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *manifest = [NSMutableArray array];
+    for (NSString *fn in files) {
+        NSString *src = [backupDir stringByAppendingPathComponent:fn];
+        NSString *dst = [kIconsCacheDir stringByAppendingPathComponent:fn];
+        [manifest addObject:@{ @"src": src, @"dst": dst }];
+    }
+
+    NSString *mPath = [[self workTempDirectory] stringByAppendingPathComponent:@"restore_all.json"];
+    [[NSJSONSerialization dataWithJSONObject:manifest options:0 error:nil] writeToFile:mPath atomically:YES];
+    NSString *out = nil;
+    int rc = spawnRootHelper(@[@"batch-write", mPath], &out);
+    [[NSFileManager defaultManager] removeItemAtPath:mPath error:nil];
+    if (rc == 0) {
+        [[BackupManager shared] setActiveThemeName:nil];
+        [self invalidatePreviewCacheForBundleID:nil];
+        [[AppLogger shared] log:@"[RESTORE] Restored ALL %lu original .isdata files", (unsigned long)manifest.count];
+        return manifest.count;
+    }
+    [[AppLogger shared] log:@"[ERR] Restore all failed rc=%d: %@", rc, out];
+    return 0;
+}
+
+- (BOOL)triggerRespring {
+    NSString *out = nil;
+    int rc = spawnRootHelper(@[@"respring"], &out);
+    [[AppLogger shared] log:@"[RESPRING] rc=%d %@", rc, out];
+    return (rc == 0);
+}
+
+@end

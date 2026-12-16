@@ -1,0 +1,7 @@
+build/
+.theos/
+packages/
+third_party/
+.DS_Store
+*.ipa
+*.tipa
