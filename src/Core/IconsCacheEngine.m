@@ -8,13 +8,14 @@
 
 static NSString * const kIconsCacheDir = @"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache";
 
-// Declare private IconServices selectors so ARC handles init/ownership semantics properly
-@interface NSObject (IconServicesSPI)
+// Declare private IconServices selectors via protocol so ARC handles init/ownership cleanly without colliding with CoreImage's digest
+@protocol IconServicesIconSPI <NSObject>
+@optional
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier;
 - (void)prepareImagesForImageDescriptors:(NSArray *)descriptors;
 - (NSUUID *)digest;
 - (NSUUID *)_digest;
-- (id)_identity;
+- (id<IconServicesIconSPI>)_identity;
 + (id)imageDescriptorNamed:(NSString *)name;
 @end
 
@@ -211,19 +212,19 @@ typedef struct {
         Class ISIconClass = NSClassFromString(@"ISIcon");
         Class ISBundleIconClass = NSClassFromString(@"ISBundleIcon");
 
-        id icon = nil;
+        id<IconServicesIconSPI> icon = nil;
         if (ISIconClass) {
-            icon = [[ISIconClass alloc] initWithBundleIdentifier:bundleID];
+            icon = [(id<IconServicesIconSPI>)[ISIconClass alloc] initWithBundleIdentifier:bundleID];
         }
         if (!icon && ISBundleIconClass) {
-            icon = [[ISBundleIconClass alloc] initWithBundleIdentifier:bundleID];
+            icon = [(id<IconServicesIconSPI>)[ISBundleIconClass alloc] initWithBundleIdentifier:bundleID];
         }
         if (!icon) return nil;
 
         if (ensureCached) {
             Class ISImageDescriptorClass = NSClassFromString(@"ISImageDescriptor");
             if (ISImageDescriptorClass && [ISImageDescriptorClass respondsToSelector:@selector(imageDescriptorNamed:)]) {
-                id desc = [ISImageDescriptorClass imageDescriptorNamed:@"com.apple.IconServices.ImageDescriptor.HomeScreen"];
+                id desc = [(Class<IconServicesIconSPI>)ISImageDescriptorClass imageDescriptorNamed:@"com.apple.IconServices.ImageDescriptor.HomeScreen"];
                 if (desc && [icon respondsToSelector:@selector(prepareImagesForImageDescriptors:)]) {
                     [icon prepareImagesForImageDescriptors:@[desc]];
                 }
@@ -240,7 +241,7 @@ typedef struct {
             if ([v isKindOfClass:[NSUUID class]]) digest = v;
         }
         if (!digest && [icon respondsToSelector:@selector(_identity)]) {
-            id ident = [icon _identity];
+            id<IconServicesIconSPI> ident = [icon _identity];
             if (ident && [ident respondsToSelector:@selector(digest)]) {
                 id v = [ident digest];
                 if ([v isKindOfClass:[NSUUID class]]) digest = v;
